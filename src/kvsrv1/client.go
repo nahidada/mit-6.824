@@ -4,6 +4,7 @@ import (
 	"6.5840/kvsrv1/rpc"
 	"6.5840/kvtest1"
 	"6.5840/tester1"
+    "time"
 )
 
 
@@ -42,11 +43,12 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
             &reply,
         )
 
-        if !ok {
-            continue
+        if ok {
+            return reply.Value, reply.Version, reply.Err
         }
-
-        return reply.Value, reply.Version, reply.Err
+        
+        time.Sleep(100 * time.Millisecond)
+        
     }
 }
 
