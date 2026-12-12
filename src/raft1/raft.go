@@ -9,12 +9,12 @@ package raft
 
 
 import (
-	//	"bytes"
+	"bytes"
 	"math/rand"
 	"sync"
 	"time"
 
-	//	"6.5840/labgob"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	"6.5840/tester1"
@@ -85,12 +85,24 @@ func (rf *Raft) GetState() (int, bool) {
 func (rf *Raft) persist() {
 	// Your code here (3C).
 	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
 	// e.Encode(rf.xxx)
 	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+    if err := e.Encode(rf.currentTerm); err != nil {
+        panic(err)
+    }
+
+    if err := e.Encode(rf.votedFor); err != nil {
+        panic(err)
+    }
+
+    if err := e.Encode(rf.log); err != nil {
+        panic(err)
+    }
+
+    raftstate := w.Bytes()
+	rf.persister.Save(raftstate, nil)
 }
 
 
@@ -101,10 +113,29 @@ func (rf *Raft) readPersist(data []byte) {
 	}
 	// Your code here (3C).
 	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
 	// var xxx
 	// var yyy
+    var currentTerm int
+    var votedFor int
+    var log []LogEntry
+
+    if err := d.Decode(&currentTerm); err != nil {
+        panic(err)
+    }
+
+    if err := d.Decode(&votedFor); err != nil {
+        panic(err)
+    }
+
+    if err := d.Decode(&log); err != nil {
+        panic(err)
+    }
+
+    rf.currentTerm = currentTerm
+    rf.votedFor = votedFor
+    rf.log = log
 	// if d.Decode(&xxx) != nil ||
 	//    d.Decode(&yyy) != nil {
 	//   error...
@@ -170,6 +201,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
         rf.currentTerm = args.Term
         rf.votedFor = -1
         rf.state = FOLLOWER
+        rf.persist()
     }
 
     reply.Term = rf.currentTerm
@@ -190,6 +222,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 
         rf.votedFor = args.CandidateId
         reply.VoteGranted = true
+
+        rf.persist()
 
         // Reset election timeout after granting vote
         rf.electionResetTime = time.Now()
@@ -260,11 +294,12 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	term := rf.currentTerm
 	
 	rf.log = append(rf.log, LogEntry{Term: term, Command: command})
+    rf.persist()
 	index := len(rf.log)-1
 
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
-
+    rf.advanceCommitIndexLocked()
 	rf.mu.Unlock()
 
 	go rf.broadcastAppendEntries()
@@ -299,6 +334,9 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
     Term    int
     Success bool
+
+    ConflictTerm  int
+    ConflictIndex int
 }
 
 func (rf *Raft) AppendEntries(
@@ -319,6 +357,7 @@ func (rf *Raft) AppendEntries(
     if args.Term > rf.currentTerm {
         rf.currentTerm = args.Term
         rf.votedFor = -1
+        rf.persist()
     }
 
     rf.state = FOLLOWER
@@ -326,24 +365,41 @@ func (rf *Raft) AppendEntries(
 
     reply.Term = rf.currentTerm
 
-    // 3. Check PrevLogIndex
+    // Follower 的日志不够长
     if args.PrevLogIndex >= len(rf.log) {
         reply.Success = false
+        reply.ConflictTerm = -1
+        reply.ConflictIndex = len(rf.log)
         return
     }
 
     // 4. Check PrevLogTerm
+    // PrevLogIndex 存在，但是 term 不匹配
     if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
         reply.Success = false
+
+        conflictTerm := rf.log[args.PrevLogIndex].Term
+        reply.ConflictTerm = conflictTerm
+
+        // 找到 Follower 中该 term 第一次出现的位置
+        conflictIndex := args.PrevLogIndex
+        for conflictIndex > 0 &&
+            rf.log[conflictIndex-1].Term == conflictTerm {
+            conflictIndex--
+        }
+
+        reply.ConflictIndex = conflictIndex
         return
     }
 
+    logChanged := false
     // 5. Find conflicting entries and append
     for i, entry := range args.Entries {
         index := args.PrevLogIndex + 1 + i
 
         if index >= len(rf.log) {
             rf.log = append(rf.log, args.Entries[i:]...)
+            logChanged = true
             break
         }
 
@@ -351,8 +407,13 @@ func (rf *Raft) AppendEntries(
 			//先截断，在尾部增加
             rf.log = rf.log[:index]
             rf.log = append(rf.log, args.Entries[i:]...)
+            logChanged = true
             break
         }
+    }
+
+    if logChanged {
+        rf.persist()
     }
 
     // 6. Update commitIndex
@@ -426,6 +487,7 @@ func (rf *Raft) replicateOnePeer(server int) {
         rf.votedFor = -1
         rf.state = FOLLOWER
         rf.electionResetTime = time.Now()
+        rf.persist()
         return
     }
 
@@ -447,10 +509,40 @@ func (rf *Raft) replicateOnePeer(server int) {
         // 检查是否可以提交日志
         rf.advanceCommitIndexLocked()
 
-    } else {
-        // 日志没有匹配，向前回退 nextIndex
-        if rf.nextIndex[server] > 1 {
-            rf.nextIndex[server]--
+    }
+
+    if !reply.Success {
+        // 防止过期 RPC 的失败响应覆盖更新的 nextIndex
+        if rf.nextIndex[server] != next {
+            return
+        }
+
+        if reply.ConflictTerm == -1 {
+            // Follower 日志太短
+            rf.nextIndex[server] = reply.ConflictIndex
+        } else {
+            // 在 Leader 的日志中查找 ConflictTerm
+            lastIndex := -1
+
+            for i := len(rf.log) - 1; i >= 0; i-- {
+                if rf.log[i].Term == reply.ConflictTerm {
+                    lastIndex = i
+                    break
+                }
+            }
+
+            if lastIndex != -1 {
+                // Leader 也有这个 term，跳到该 term 最后一条日志之后
+                rf.nextIndex[server] = lastIndex + 1
+            } else {
+                // Leader 没有这个 term，直接跳到 Follower 提供的位置
+                rf.nextIndex[server] = reply.ConflictIndex
+            }
+        }
+
+        // nextIndex 至少为 1，因为 index 0 是 dummy entry
+        if rf.nextIndex[server] < 1 {
+            rf.nextIndex[server] = 1
         }
     }
 }
@@ -495,6 +587,9 @@ func (rf *Raft) startElection() {
     rf.currentTerm++
     rf.state = CANDIDATE
     rf.votedFor = rf.me
+
+    rf.persist()
+
     rf.electionResetTime = time.Now()
 
     term := rf.currentTerm
@@ -551,6 +646,7 @@ func (rf *Raft) startElection() {
                 rf.votedFor = -1
                 rf.state = FOLLOWER
 				rf.electionResetTime = time.Now()
+                rf.persist()
                 return
             }
 
