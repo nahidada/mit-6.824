@@ -40,6 +40,7 @@ type Raft struct {
 	// 3B
 	log         []LogEntry
 	applyCh chan raftapi.ApplyMsg
+    snapshotCh chan raftapi.ApplyMsg
 
 	//volatile state on all servers
 	commitIndex int
@@ -55,9 +56,30 @@ type Raft struct {
 	heartbeatTimeout time.Duration
 	electionResetTime time.Time
 
+    lastIncludedIndex int
+    lastIncludedTerm  int
+
+    snapshot []byte
+
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
 
+}
+
+func (rf *Raft) lastLogIndexLocked() int {
+    return rf.lastIncludedIndex + len(rf.log) - 1
+}
+
+func (rf *Raft) getLogIndexLocked(index int) int {
+    return index - rf.lastIncludedIndex
+}
+
+func (rf *Raft) getLogEntryLocked(index int) LogEntry {
+    return rf.log[index-rf.lastIncludedIndex]
+}
+
+func (rf *Raft) getLastLogIndexLocked() int {
+    return rf.lastIncludedIndex + len(rf.log) - 1
 }
 
 // return currentTerm and whether this server
@@ -101,8 +123,16 @@ func (rf *Raft) persist() {
         panic(err)
     }
 
+    if err := e.Encode(rf.lastIncludedIndex); err != nil {
+        panic(err)
+    }
+
+    if err := e.Encode(rf.lastIncludedTerm); err != nil {
+        panic(err)
+    }
+
     raftstate := w.Bytes()
-	rf.persister.Save(raftstate, nil)
+	rf.persister.Save(raftstate, rf.snapshot)
 }
 
 
@@ -120,6 +150,8 @@ func (rf *Raft) readPersist(data []byte) {
     var currentTerm int
     var votedFor int
     var log []LogEntry
+    var lastIncludedIndex int
+    var lastIncludedTerm int
 
     if err := d.Decode(&currentTerm); err != nil {
         panic(err)
@@ -132,6 +164,17 @@ func (rf *Raft) readPersist(data []byte) {
     if err := d.Decode(&log); err != nil {
         panic(err)
     }
+
+    if err := d.Decode(&lastIncludedIndex); err != nil {
+        panic(err)
+    }
+
+    if err := d.Decode(&lastIncludedTerm); err != nil {
+        panic(err)
+    }
+
+    rf.lastIncludedIndex = lastIncludedIndex
+    rf.lastIncludedTerm = lastIncludedTerm
 
     rf.currentTerm = currentTerm
     rf.votedFor = votedFor
@@ -159,8 +202,55 @@ func (rf *Raft) PersistBytes() int {
 // that index. Raft should now trim its log as much as possible.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	// Your code here (3D).
+    rf.mu.Lock()
+    defer rf.mu.Unlock()
+    
+    if index <= rf.lastIncludedIndex {
+        return
+    }
+
+    if index > rf.lastApplied || index > rf.commitIndex {
+        return
+    }
+
+    pos := index - rf.lastIncludedIndex
+
+    if pos < 0 || pos >= len(rf.log) {
+        return
+    }
+
+    term := rf.log[pos].Term
+    
+    // 4. 复制保留的日志，释放旧底层数组
+    newLog := make([]LogEntry, 1, len(rf.log)-pos)
+    newLog[0] = LogEntry{Term: term}
+    newLog = append(newLog, rf.log[pos+1:]...)
+
+    rf.log = newLog
+
+    // 5. 更新 Snapshot 边界
+    rf.lastIncludedIndex = index
+    rf.lastIncludedTerm = term
+
+    // 6. 持久化
+    rf.snapshot = append([]byte(nil), snapshot...)
+    rf.persist()
 
 }
+
+type InstallSnapshotArgs struct {
+    Term              int
+    LeaderId          int
+    LastIncludedIndex int
+    LastIncludedTerm  int
+    Data              []byte
+}
+
+type InstallSnapshotReply struct {
+    Term int
+}
+
+
 
 type LogEntry struct {
 	Term    int
@@ -207,8 +297,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
     reply.Term = rf.currentTerm
 
     // 3. Get receiver's last log entry
-    lastLogIndex := len(rf.log) - 1
-    lastLogTerm := rf.log[lastLogIndex].Term
+    lastLogIndex := rf.getLastLogIndexLocked()
+    lastLogTerm := rf.getLogEntryLocked(lastLogIndex).Term
 
     // 4. Check whether candidate's log is at least as up-to-date
     candidateUpToDate :=
@@ -295,7 +385,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	
 	rf.log = append(rf.log, LogEntry{Term: term, Command: command})
     rf.persist()
-	index := len(rf.log)-1
+	index := rf.getLastLogIndexLocked()
 
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
@@ -365,26 +455,38 @@ func (rf *Raft) AppendEntries(
 
     reply.Term = rf.currentTerm
 
+    lastLogIndex := rf.getLastLogIndexLocked()
+
     // Follower 的日志不够长
-    if args.PrevLogIndex >= len(rf.log) {
+    if args.PrevLogIndex > lastLogIndex {
         reply.Success = false
         reply.ConflictTerm = -1
-        reply.ConflictIndex = len(rf.log)
+        reply.ConflictIndex = lastLogIndex + 1
+        return
+    }
+
+    //follower 的日志已经被 snapshot 截断了，无法匹配 PrevLogIndex, 让leader 判断要不要发送snapshot
+    if args.PrevLogIndex < rf.lastIncludedIndex {
+        reply.Success = false
+        reply.ConflictTerm = -1
+        reply.ConflictIndex = rf.lastIncludedIndex + 1
         return
     }
 
     // 4. Check PrevLogTerm
+    prevEntry := rf.getLogEntryLocked(args.PrevLogIndex)
+
     // PrevLogIndex 存在，但是 term 不匹配
-    if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+    if prevEntry.Term != args.PrevLogTerm {
         reply.Success = false
 
-        conflictTerm := rf.log[args.PrevLogIndex].Term
+        conflictTerm := rf.getLogEntryLocked(args.PrevLogIndex).Term
         reply.ConflictTerm = conflictTerm
 
         // 找到 Follower 中该 term 第一次出现的位置
         conflictIndex := args.PrevLogIndex
-        for conflictIndex > 0 &&
-            rf.log[conflictIndex-1].Term == conflictTerm {
+        for conflictIndex > rf.lastIncludedIndex &&
+            rf.getLogEntryLocked(conflictIndex-1).Term == conflictTerm {
             conflictIndex--
         }
 
@@ -397,15 +499,18 @@ func (rf *Raft) AppendEntries(
     for i, entry := range args.Entries {
         index := args.PrevLogIndex + 1 + i
 
-        if index >= len(rf.log) {
+        if index > rf.getLastLogIndexLocked() {
             rf.log = append(rf.log, args.Entries[i:]...)
             logChanged = true
             break
         }
 
-        if rf.log[index].Term != entry.Term {
+        // 将绝对 index 转换为 rf.log 的切片下标
+        sliceIndex := rf.getLogIndexLocked(index)
+
+        if rf.log[sliceIndex].Term != entry.Term {
 			//先截断，在尾部增加
-            rf.log = rf.log[:index]
+            rf.log = rf.log[:sliceIndex]
             rf.log = append(rf.log, args.Entries[i:]...)
             logChanged = true
             break
@@ -417,7 +522,7 @@ func (rf *Raft) AppendEntries(
     }
 
     // 6. Update commitIndex
-    lastLogIndex := len(rf.log) - 1
+    lastLogIndex = rf.getLastLogIndexLocked()
 
     if args.LeaderCommit > rf.commitIndex {
         rf.commitIndex = min(args.LeaderCommit, lastLogIndex)
@@ -438,6 +543,139 @@ func (rf *Raft) sendAppendEntries(
     )
 }
 
+// leader 发送 InstallSnapshot RPC 给 follower
+func (rf *Raft) sendInstallSnapshot(server int) {
+    rf.mu.Lock()
+
+    args := InstallSnapshotArgs{
+        Term:              rf.currentTerm,
+        LeaderId:          rf.me,
+        LastIncludedIndex: rf.lastIncludedIndex,
+        LastIncludedTerm:  rf.lastIncludedTerm,
+        Data:              append([]byte(nil), rf.snapshot...),
+    }
+
+    term := rf.currentTerm
+
+    rf.mu.Unlock()
+
+    var reply InstallSnapshotReply
+
+    ok := rf.peers[server].Call(
+        "Raft.InstallSnapshot",
+        &args,
+        &reply,
+    )
+
+    if !ok {
+        return
+    }
+
+    rf.mu.Lock()
+    defer rf.mu.Unlock()
+
+    if rf.currentTerm != term || rf.state != LEADER {
+        return
+    }
+
+    if reply.Term > rf.currentTerm {
+        rf.currentTerm = reply.Term
+        rf.votedFor = -1
+        rf.state = FOLLOWER
+        rf.persist()
+        return
+    }
+    // 安装 Snapshot 成功后，更新 nextIndex 和 matchIndex
+    if rf.nextIndex[server] <= args.LastIncludedIndex {
+        rf.matchIndex[server] = max(
+            rf.matchIndex[server],
+            args.LastIncludedIndex,
+        )
+
+        rf.nextIndex[server] = max(
+            rf.nextIndex[server],
+            args.LastIncludedIndex+1,
+        )
+    }
+}
+
+func (rf *Raft) InstallSnapshot(
+    args *InstallSnapshotArgs,
+    reply *InstallSnapshotReply,
+) {
+    rf.mu.Lock()
+    
+
+    termChanged := false
+
+    reply.Term = rf.currentTerm
+
+    if args.Term < rf.currentTerm {
+        rf.mu.Unlock()
+        return
+    }
+
+    if args.Term > rf.currentTerm {
+        rf.currentTerm = args.Term
+        rf.votedFor = -1
+        termChanged = true
+    }
+
+    rf.state = FOLLOWER
+    rf.electionResetTime = time.Now()
+
+    reply.Term = rf.currentTerm
+
+    // 判断snapshot是否过期
+    if args.LastIncludedIndex <= rf.lastIncludedIndex {
+        if termChanged {
+            rf.persist()
+        }
+        rf.mu.Unlock()
+        return
+    }
+
+    // 后面处理日志保留、Snapshot 安装
+    //dummy entry
+    newLog := []LogEntry{
+        {Term: args.LastIncludedTerm},
+    }
+
+    //oldindex 之前的日志可以丢弃，保留 oldindex 之后的日志
+    oldIndex := args.LastIncludedIndex - rf.lastIncludedIndex
+
+    if oldIndex >= 0 && oldIndex < len(rf.log) {
+        if rf.log[oldIndex].Term == args.LastIncludedTerm {
+            newLog = append(newLog, rf.log[oldIndex+1:]...)
+        }
+    }
+
+    rf.log = newLog
+    // 更新 Snapshot 边界
+    rf.lastIncludedIndex = args.LastIncludedIndex
+    rf.lastIncludedTerm = args.LastIncludedTerm
+
+    rf.snapshot = append([]byte(nil), args.Data...)
+
+    // 安装snapshot后，follwer 已经拥有了lastIncludedIndex的日志，commitIndex 也要更新
+    if rf.commitIndex < rf.lastIncludedIndex {
+        rf.commitIndex = rf.lastIncludedIndex
+    }
+    
+    msg := raftapi.ApplyMsg{
+        SnapshotValid: true,
+        Snapshot:      rf.snapshot,
+        SnapshotIndex: rf.lastIncludedIndex,
+        SnapshotTerm:  rf.lastIncludedTerm,
+    }
+    rf.persist()
+    rf.mu.Unlock()
+
+    rf.snapshotCh <- msg
+
+    
+}
+
 func (rf *Raft) replicateOnePeer(server int) {
     rf.mu.Lock()
 
@@ -446,17 +684,27 @@ func (rf *Raft) replicateOnePeer(server int) {
         return
     }
 
+    if rf.nextIndex[server] <= rf.lastIncludedIndex {
+        //send snapshot
+        rf.mu.Unlock()
+        go rf.sendInstallSnapshot(server)
+        
+        return
+    }
+
     term := rf.currentTerm
     next := rf.nextIndex[server]
 
     // nextIndex 指向下一条需要发送的日志
     prevLogIndex := next - 1
-    prevLogTerm := rf.log[prevLogIndex].Term
+    prevLogTerm := rf.getLogEntryLocked(prevLogIndex).Term
 
     // 复制需要发送的日志
+    nextIndex := rf.getLogIndexLocked(next)
+
     entries := append(
         []LogEntry(nil),
-        rf.log[next:]...,
+        rf.log[nextIndex:]...,
     )
 
     args := AppendEntriesArgs{
@@ -524,8 +772,8 @@ func (rf *Raft) replicateOnePeer(server int) {
             // 在 Leader 的日志中查找 ConflictTerm
             lastIndex := -1
 
-            for i := len(rf.log) - 1; i >= 0; i-- {
-                if rf.log[i].Term == reply.ConflictTerm {
+            for i := rf.getLastLogIndexLocked(); i >= rf.lastIncludedIndex; i-- {
+                if rf.getLogEntryLocked(i).Term == reply.ConflictTerm {
                     lastIndex = i
                     break
                 }
@@ -560,7 +808,7 @@ func (rf *Raft) broadcastAppendEntries() {
 func (rf *Raft) becomeLeaderLocked() {
     rf.state = LEADER
 
-    lastLogIndex := len(rf.log) - 1
+    lastLogIndex := rf.getLastLogIndexLocked()
 
     rf.nextIndex = make([]int, len(rf.peers))
     rf.matchIndex = make([]int, len(rf.peers))
@@ -595,11 +843,11 @@ func (rf *Raft) startElection() {
     term := rf.currentTerm
 
     // 2. 构造 RequestVote 参数
-    lastLogIndex := len(rf.log) - 1
-    lastLogTerm := 0
+    lastLogIndex := rf.getLastLogIndexLocked()
+    lastLogTerm := rf.getLogEntryLocked(lastLogIndex).Term
 
     if lastLogIndex >= 0 {
-        lastLogTerm = rf.log[lastLogIndex].Term
+        lastLogTerm = rf.getLogEntryLocked(lastLogIndex).Term
     }
 
     args := RequestVoteArgs{
@@ -697,13 +945,13 @@ func (rf *Raft) ticker() {
 
 // 调用者必须已经持有 rf.mu
 func (rf *Raft) advanceCommitIndexLocked() {
-    for N := len(rf.log) - 1; N > rf.commitIndex; N-- {
+    for N := rf.getLastLogIndexLocked(); N > rf.commitIndex; N-- {
 
         // Raft 论文 Figure 2:
         // Only commit entries from current term
         // by counting replicas.
 
-        if rf.log[N].Term != rf.currentTerm {
+        if rf.getLogEntryLocked(N).Term != rf.currentTerm {
             continue
         }
 
@@ -723,33 +971,55 @@ func (rf *Raft) advanceCommitIndexLocked() {
 }
 
 func (rf *Raft) applier() {
+    ticker := time.NewTicker(10 * time.Millisecond)
+    defer ticker.Stop()
+
     for {
-        rf.mu.Lock()
+        select {
+        case snapshot := <-rf.snapshotCh:
+            rf.mu.Lock()
 
-        var msgs []raftapi.ApplyMsg
+            // 丢弃已经过期的 Snapshot
+            if snapshot.SnapshotIndex <= rf.lastApplied {
+                rf.mu.Unlock()
+                continue
+            }
 
-        for rf.lastApplied < rf.commitIndex {
-            rf.lastApplied++
+            rf.lastApplied = snapshot.SnapshotIndex
 
-            index := rf.lastApplied
+            rf.mu.Unlock()
+
+            rf.applyCh <- snapshot
+
+        case <-ticker.C:
+            rf.mu.Lock()
+
+            // 已经安装了 Snapshot，但还没有应用到 Service
+            if rf.lastApplied < rf.lastIncludedIndex {
+                rf.mu.Unlock()
+                continue
+            }
+
+            if rf.lastApplied >= rf.commitIndex {
+                rf.mu.Unlock()
+                continue
+            }
+
+            index := rf.lastApplied + 1
+            logindex := rf.getLogIndexLocked(index)
 
             msg := raftapi.ApplyMsg{
                 CommandValid: true,
-                Command:      rf.log[index].Command,
+                Command:      rf.log[logindex].Command,
                 CommandIndex: index,
             }
 
-            msgs = append(msgs, msg)
-        }
+            rf.lastApplied = index
 
-        rf.mu.Unlock()
+            rf.mu.Unlock()
 
-        // 不要持有 rf.mu 发送 channel
-        for _, msg := range msgs {
             rf.applyCh <- msg
         }
-
-        time.Sleep(10 * time.Millisecond)
     }
 }
 
@@ -770,6 +1040,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.me = me
 
 	rf.applyCh = applyCh
+    rf.snapshotCh = make(chan raftapi.ApplyMsg, 1)
 
 	// Your initialization code here (3A, 3B, 3C).
 	// 2. Initialize volatile state
@@ -794,6 +1065,10 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
+    rf.snapshot = persister.ReadSnapshot()
+
+    rf.commitIndex = rf.lastIncludedIndex
+    rf.lastApplied = rf.lastIncludedIndex
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
